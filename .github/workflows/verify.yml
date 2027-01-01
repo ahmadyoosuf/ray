@@ -1,0 +1,57 @@
+name: verify
+on:
+  push:
+    branches: [ci-verify]
+permissions:
+  contents: read
+jobs:
+  sql:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix: {what: [before, after]}
+    services:
+      mysql:
+        image: mysql:8.4
+        env: {MYSQL_ROOT_PASSWORD: pw, MYSQL_DATABASE: d}
+        ports: ["3306:3306"]
+      postgres:
+        image: postgres:17
+        env: {POSTGRES_PASSWORD: pw}
+        ports: ["5432:5432"]
+    steps:
+      - uses: actions/checkout@v7
+        with: {ref: ci-verify, path: v}
+      - uses: actions/setup-python@v6
+        with: {python-version: "3.12"}
+      - name: Ray nightly with the changed files copied in
+        run: |
+          pip install -q "ray[data] @ https://s3-us-west-2.amazonaws.com/ray-wheels/latest/ray-3.0.0.dev0-cp312-cp312-manylinux2014_x86_64.whl" pytest pymysql cryptography "psycopg[binary]" 2>&1 | tail -2
+          python -c "import ray; print(ray.__version__, ray.__commit__)"
+          S=$(python -c "import ray,os; print(os.path.dirname(ray.__file__))"); git clone -q --depth 1 --filter=blob:none --sparse https://github.com/ray-project/ray.git src; git -C src sparse-checkout set python/ray/data python/ray/tests
+          diff src/python/ray/data/_internal/datasource/sql_datasource.py $S/data/_internal/datasource/sql_datasource.py && echo "nightly has the same datasource file as master"
+          cp -r src/python/ray/data/tests $S/data/; cp -r src/python/ray/tests $S/
+          cp v/files/test_sql.py $S/data/tests/datasource/test_sql.py
+          test ${{ matrix.what }} = before || cp v/files/sql_datasource.py $S/data/_internal/datasource/sql_datasource.py
+          echo "S=$S" >> $GITHUB_ENV
+      - name: real databases
+        run: |
+          cat > db.py <<'P'
+          import pymysql, psycopg, ray, ray.data, sys
+          rows = [(i, None if i < 10 else f"c{i}") for i in range(200)]
+          my = lambda: pymysql.connect(host="127.0.0.1", user="root", password="pw", database="d")
+          pg = lambda: psycopg.connect("host=127.0.0.1 user=postgres password=pw")
+          ray.init(num_cpus=4, log_to_driver=False, logging_level="ERROR")
+          for name, conn, fn in (("MySQL 8.4, default MD5", my, "MD5"), ("MySQL 8.4, CRC32", my, "CRC32"), ("PostgreSQL 17, hashtext", pg, "hashtext")):
+              c = conn(); cur = c.cursor(); cur.execute("DROP TABLE IF EXISTS t"); cur.execute("CREATE TABLE t (id INT, customer VARCHAR(20))")
+              cur.executemany("INSERT INTO t VALUES (%s, %s)", rows); c.commit(); c.close()
+              for n in (1, 4):
+                  try:
+                      ds = ray.data.read_sql("SELECT * FROM t", conn, shard_keys=["customer"], shard_hash_fn=fn, override_num_blocks=n).materialize()
+                      got = sorted(r["id"] for r in ds.take_all())
+                      print(f"DB {name}: {n} blocks -> {len(got)} of 200 rows, distinct {len(set(got))}", flush=True)
+                  except Exception as e: print(f"DB {name}: {n} blocks -> {type(e).__name__}: {str(e)[:200]}", flush=True)
+          P
+          python db.py 2>&1 | grep "^DB"
+      - name: test_sql.py
+        run: cd /tmp && python -m pytest -q $S/data/tests/datasource/test_sql.py 2>&1 | grep -E "passed|failed|FAILED|ERROR|assert" | tail -20
